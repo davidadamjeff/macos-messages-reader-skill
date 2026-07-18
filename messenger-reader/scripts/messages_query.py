@@ -389,6 +389,7 @@ def list_chats(conn: sqlite3.Connection, query: str | None, limit: int) -> list[
         LEFT JOIN message m ON m.ROWID = cmj.message_id
         {where}
         GROUP BY c.ROWID
+        HAVING COUNT(DISTINCT cmj.message_id) > 0
         ORDER BY last_date DESC, c.ROWID DESC
         LIMIT ?
     """
@@ -481,6 +482,10 @@ def unique_chats(chats: list[dict[str, object]]) -> list[dict[str, object]]:
     return unique
 
 
+def chat_has_messages(chat: dict[str, object]) -> bool:
+    return int(chat.get("message_count") or 0) > 0
+
+
 def chat_is_one_to_one(chat: dict[str, object]) -> bool:
     handles = [str(item) for item in chat.get("handles", []) if item]
     return len(set(handles)) == 1
@@ -494,9 +499,9 @@ def find_chats(
 ) -> tuple[list[dict[str, object]], list[str]]:
     notes: list[str] = []
     if not query:
-        return list_chats(conn, None, limit), notes
+        return [chat for chat in list_chats(conn, None, limit) if chat_has_messages(chat)], notes
 
-    direct = list_chats(conn, query, limit)
+    direct = [chat for chat in list_chats(conn, query, limit) if chat_has_messages(chat)]
     if not resolve_contacts:
         return direct, notes
 
@@ -507,7 +512,7 @@ def find_chats(
             notes.append("No macOS Contacts identifiers found; query by phone/email may be required.")
         return direct, notes
 
-    candidates = list_chats(conn, None, 2000)
+    candidates = [chat for chat in list_chats(conn, None, 2000) if chat_has_messages(chat)]
     matched = [chat for chat in candidates if chat_matches_identifiers(chat, identifiers)]
     combined = unique_chats(direct + matched)
     combined.sort(key=lambda item: str(item.get("last_date") or ""), reverse=True)
@@ -1108,7 +1113,7 @@ def main() -> int:
                 eprint(f"Obs: {note}")
             return 1
         if args.include_all_matching_chats:
-            selected_chats = chats
+            selected_chats = [item for item in chats if chat_has_messages(item)]
             if not args.include_group_chats:
                 skipped = [item for item in selected_chats if not chat_is_one_to_one(item)]
                 selected_chats = [item for item in selected_chats if chat_is_one_to_one(item)]

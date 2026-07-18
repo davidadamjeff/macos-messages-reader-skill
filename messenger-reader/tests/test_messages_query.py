@@ -106,11 +106,13 @@ class MergeTests(unittest.TestCase):
             "chat_id": 10,
             "handles": ["+12025550100"],
             "last_date": "2026-07-01T10:00:00+02:00",
+            "message_count": 5,
         }
         email_chat = {
             "chat_id": 11,
             "handles": ["contact@example.com"],
             "last_date": "2026-07-02T10:00:00+02:00",
+            "message_count": 3,
         }
         list_chats.side_effect = [[phone_chat], [phone_chat, email_chat]]
         lookup_contacts.return_value = [
@@ -121,6 +123,27 @@ class MergeTests(unittest.TestCase):
 
         self.assertEqual(chats, [email_chat, phone_chat])
         self.assertIn("Included additional chats matched through macOS Contacts identifiers.", notes)
+
+    @patch.object(messages_query, "list_chats")
+    def test_empty_chat_records_are_filtered_before_classification(self, list_chats) -> None:
+        active_chat = {
+            "chat_id": 38,
+            "handles": ["+12025550100"],
+            "last_date": "2026-07-02T10:00:00+02:00",
+            "message_count": 12,
+        }
+        empty_chat = {
+            "chat_id": 276,
+            "handles": ["+12025550100", "contact@example.com"],
+            "last_date": None,
+            "message_count": 0,
+        }
+        list_chats.return_value = [active_chat, empty_chat]
+
+        chats, notes = messages_query.find_chats(object(), "+12025550100", 10, False)
+
+        self.assertEqual(chats, [active_chat])
+        self.assertEqual(notes, [])
 
 
 class ConfigAndAttachmentTests(unittest.TestCase):
