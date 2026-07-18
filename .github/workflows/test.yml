@@ -1,0 +1,20 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python tests
+        run: python3 -m unittest discover -s messenger-reader/tests -v
+      - name: Type-check Contacts helper
+        run: xcrun swiftc -typecheck messenger-reader/scripts/contacts_lookup.swift
+      - name: Type-check Vision helper
+        run: xcrun swiftc -typecheck messenger-reader/scripts/vision_describe.swift

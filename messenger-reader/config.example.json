@@ -1,0 +1,10 @@
+{
+  "me_name": "Me",
+  "attachment_mode": "none",
+  "attachments_dir": "./exports/attachments",
+  "resolve_contacts": true,
+  "include_all_matching_chats": true,
+  "include_group_chats": false,
+  "format": "json",
+  "output_dir": "./exports"
+}

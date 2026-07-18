@@ -1,0 +1,4 @@
+interface:
+  display_name: "Messenger Reader"
+  short_description: "Read local macOS Messages threads"
+  default_prompt: "Use $messenger-reader to show my 10 latest messages with a contact."
