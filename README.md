@@ -1,12 +1,14 @@
-# macOS Messages Reader Skill
+# macOS Messages Reader Agent Skill
 
-A local, read-only Codex skill for searching, exporting, and summarizing conversations from macOS Messages `chat.db`.
+A local, read-only Agent Skill for searching, exporting, and summarizing conversations from macOS Messages `chat.db`. It works with Codex, Claude Code, and directly from the command line.
 
 It supports SMS and iMessage, contact resolution, merged one-to-one histories, tapbacks, attachments, emoji-preserving rich-text decoding, JSON/text output, local Apple Vision analysis, and optional attachment extraction.
 
 ## Privacy
 
-All database access and Apple Vision processing happen locally. The skill never writes to `chat.db` and does not upload messages or attachments.
+The bundled scripts read the database and run Apple Vision locally. They never write to `chat.db` or upload messages or attachments themselves.
+
+When an AI agent summarizes script output, selected message content may be processed by that agent's model provider according to its settings and privacy policy. Use the command-line interface directly when output must remain entirely outside an AI conversation.
 
 Do not commit exports, copied attachments, contact files, personal config files, or any Messages database files. The included `.gitignore` blocks the common sensitive paths and formats.
 
@@ -14,17 +16,29 @@ Do not commit exports, copied attachments, contact files, personal config files,
 
 - macOS
 - Python 3.9 or later
-- Full Disk Access for the terminal or Codex app reading `~/Library/Messages/chat.db`
+- Full Disk Access for the terminal or local agent reading `~/Library/Messages/chat.db`
 - Contacts permission for name/phone/email resolution
 - Xcode Command Line Tools for the optional Swift-based Apple Vision helper
 
-## Install
+## Install for Codex
 
 ```bash
 git clone https://github.com/iDavid92/macos-messages-reader-skill.git
 mkdir -p ~/.codex/skills
 ln -s "$(pwd)/macos-messages-reader-skill/messenger-reader" ~/.codex/skills/messenger-reader
 ```
+
+## Install for Claude Code
+
+```bash
+git clone https://github.com/iDavid92/macos-messages-reader-skill.git
+mkdir -p ~/.claude/skills
+ln -s "$(pwd)/macos-messages-reader-skill/messenger-reader" ~/.claude/skills/messenger-reader
+```
+
+Claude Code can invoke it automatically from the skill description or explicitly as `/messenger-reader`. The `agents/openai.yaml` file only provides optional Codex UI metadata and is not required by Claude Code.
+
+Both integrations require a local macOS session with filesystem access and Full Disk Access. Cloud-only sessions cannot read `~/Library/Messages/chat.db` from your Mac.
 
 ## Basic usage
 
