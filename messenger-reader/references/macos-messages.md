@@ -23,6 +23,8 @@ Message dates are normally nanoseconds since `2001-01-01T00:00:00Z`. Older rows 
 
 The same person may have separate SMS/iMessage chats for phone numbers and email addresses. Resolve all macOS Contacts identifiers, merge matching one-to-one chats, and deduplicate events by message GUID with `ROWID` as fallback.
 
+Messages can retain empty legacy rows in `chat` whose handles suggest a group even though `chat_message_join` contains no messages for that row. Exclude rows with a joined message count of zero before classifying a chat as one-to-one or group.
+
 Some attributed-body payloads may be gzip-compressed. Decompress payloads beginning with the `1f 8b` signature before plist or streamtyped parsing.
 
 ## Permissions

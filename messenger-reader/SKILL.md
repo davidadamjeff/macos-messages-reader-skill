@@ -15,7 +15,8 @@ Use this skill for local, read-only access to Apple's Messages database. Do not 
 4. Set attachment handling with `--attachment-mode none|vision|extract|both`. `--describe-images` remains a backward-compatible shortcut for Vision.
 5. For JSON exports, pass `--contact-name`, `--me-name`, and `--output auto` to create a readable `ME-CONTACT-start-date-end-date-json.txt` filename containing valid JSON.
 6. Add `--resolve-contacts --include-all-matching-chats` when exporting a person across SMS, iMessage, phone, and email histories. Matching one-to-one chats are merged and deduplicated by message GUID; group chats are skipped unless `--include-group-chats` is explicitly passed.
-7. Return concise message excerpts unless the user explicitly asks for raw JSON, a file export, or more context.
+7. Ignore chat metadata rows with zero joined messages before deciding whether a match is a private chat or a group chat. Empty legacy rows can contain several handles without representing an actual conversation.
+8. Return concise message excerpts unless the user explicitly asks for raw JSON, a file export, or more context.
 
 Example:
 
