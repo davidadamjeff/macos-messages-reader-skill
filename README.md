@@ -38,7 +38,7 @@ Do not commit exports, copied attachments, contact files, personal config files,
 ## Install for Codex
 
 ```bash
-git clone https://github.com/iDavid92/macos-messages-reader-skill.git
+git clone https://github.com/davidadamjeff/macos-messages-reader-skill.git
 mkdir -p ~/.codex/skills
 ln -s "$(pwd)/macos-messages-reader-skill/messenger-reader" ~/.codex/skills/messenger-reader
 ```
@@ -46,7 +46,7 @@ ln -s "$(pwd)/macos-messages-reader-skill/messenger-reader" ~/.codex/skills/mess
 ## Install for Claude Code
 
 ```bash
-git clone https://github.com/iDavid92/macos-messages-reader-skill.git
+git clone https://github.com/davidadamjeff/macos-messages-reader-skill.git
 mkdir -p ~/.claude/skills
 ln -s "$(pwd)/macos-messages-reader-skill/messenger-reader" ~/.claude/skills/messenger-reader
 ```
