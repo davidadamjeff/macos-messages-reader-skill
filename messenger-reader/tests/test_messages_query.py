@@ -35,6 +35,17 @@ def streamtyped_blob(text: str, mutable: bool = True) -> bytes:
     )
 
 
+def audio_transcription_blob(text: str) -> bytes:
+    value = text.encode("utf-8")
+    return (
+        streamtyped_blob("\uFFFC", mutable=False)
+        + b"\x86\x92\x84\x96\x96\x14IMAudioTranscription\x86\x92\x84\x96\x96"
+        + encoded_length(len(value))
+        + value
+        + b"\x86"
+    )
+
+
 class StreamtypedExtractionTests(unittest.TestCase):
     def test_short_text_does_not_return_internal_class_name(self) -> None:
         self.assertEqual(
@@ -67,6 +78,62 @@ class StreamtypedExtractionTests(unittest.TestCase):
             messages_query.extract_attributed_text(blob),
             "Komprimerat 😀",
         )
+
+    def test_audio_transcription_attribute_is_decoded(self) -> None:
+        text = "Ett transkriberat röstmeddelande 🎙️"
+        self.assertEqual(
+            messages_query.extract_audio_transcription(audio_transcription_blob(text)),
+            text,
+        )
+
+    def test_long_audio_transcription_uses_multibyte_length(self) -> None:
+        text = "Det här är en längre transkribering. " * 12
+        self.assertEqual(
+            messages_query.extract_audio_transcription(audio_transcription_blob(text)),
+            text.strip(),
+        )
+
+    def test_audio_transcription_is_none_when_attribute_is_absent(self) -> None:
+        self.assertIsNone(messages_query.extract_audio_transcription(streamtyped_blob("\uFFFC")))
+
+    def test_gzip_compressed_audio_transcription(self) -> None:
+        text = "Komprimerad Apple-transkribering"
+        self.assertEqual(
+            messages_query.extract_audio_transcription(gzip.compress(audio_transcription_blob(text))),
+            text,
+        )
+
+
+class AudioMessageOutputTests(unittest.TestCase):
+    def test_stored_transcription_becomes_message_text_and_metadata(self) -> None:
+        connection = messages_query.sqlite3.connect(":memory:")
+        connection.row_factory = messages_query.sqlite3.Row
+        connection.executescript(
+            """
+            CREATE TABLE message (
+                ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB,
+                date INTEGER, is_from_me INTEGER, is_audio_message INTEGER, handle_id INTEGER
+            );
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+            CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY);
+            """
+        )
+        transcript = "Hej från ett voice message"
+        connection.execute(
+            "INSERT INTO message VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, "audio-guid", "\uFFFC", audio_transcription_blob(transcript), 1, 1, 1, None),
+        )
+        connection.execute("INSERT INTO chat_message_join VALUES (7, 1, 1)")
+
+        messages = messages_query.get_messages_between(connection, 7, 10, None, None, "Me", "Contact")
+
+        self.assertEqual(messages[0]["message_type"], "audio")
+        self.assertEqual(messages[0]["text"], transcript)
+        self.assertEqual(messages[0]["transcription"], transcript)
+        self.assertEqual(messages[0]["transcription_source"], "apple_messages")
+        self.assertTrue(messages[0]["transcription_available"])
 
 
 class MergeTests(unittest.TestCase):

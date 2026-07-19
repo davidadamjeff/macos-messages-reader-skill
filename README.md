@@ -2,7 +2,7 @@
 
 A local, read-only Agent Skill for searching, exporting, and summarizing conversations from macOS Messages `chat.db`. It works with Codex, Claude Code, and directly from the command line.
 
-It supports SMS and iMessage, contact resolution, merged one-to-one histories, tapbacks, attachments, emoji-preserving rich-text decoding, JSON/text output, local Apple Vision analysis, and optional attachment extraction.
+It supports SMS and iMessage, contact resolution, merged one-to-one histories, Apple voice-message transcriptions, tapbacks, attachments, emoji-preserving rich-text decoding, JSON/text output, local Apple Vision analysis, and optional attachment extraction.
 
 ## How this differs from other exporters
 
@@ -15,6 +15,7 @@ Compared with [VasimPatel/imessage-exporter](https://github.com/VasimPatel/imess
 - native macOS Contacts resolution and merging phone/email histories for one person
 - message GUID deduplication and default exclusion of group conversations
 - decoding attributed message bodies while preserving short text and emoji
+- decoding Apple's stored transcriptions for native Messages voice notes
 - tapbacks, attachment metadata, optional extraction, and local Apple Vision analysis
 
 `imessage-exporter` is a better fit when you want a conventional bulk archive organized by contact and date, CSV output, scheduled database snapshots and backups, or Qdrant preparation. The projects are complementary: use this one for conversational retrieval and agent workflows, and a bulk exporter for long-running archival pipelines.
