@@ -4,6 +4,21 @@ A local, read-only Agent Skill for searching, exporting, and summarizing convers
 
 It supports SMS and iMessage, contact resolution, merged one-to-one histories, tapbacks, attachments, emoji-preserving rich-text decoding, JSON/text output, local Apple Vision analysis, and optional attachment extraction.
 
+## How this differs from other exporters
+
+This project is an agent-first, selective reader rather than a bulk archive pipeline. It is designed for requests such as "show my latest messages with Alex," date-bounded conversation exports, and AI-assisted summaries while keeping database access read-only.
+
+Compared with [VasimPatel/imessage-exporter](https://github.com/VasimPatel/imessage-exporter), this project focuses on:
+
+- direct integration with Codex and Claude Code through the Agent Skills format
+- read-only queries against the live Messages database, including current WAL-backed data
+- native macOS Contacts resolution and merging phone/email histories for one person
+- message GUID deduplication and default exclusion of group conversations
+- decoding attributed message bodies while preserving short text and emoji
+- tapbacks, attachment metadata, optional extraction, and local Apple Vision analysis
+
+`imessage-exporter` is a better fit when you want a conventional bulk archive organized by contact and date, CSV output, scheduled database snapshots and backups, or Qdrant preparation. The projects are complementary: use this one for conversational retrieval and agent workflows, and a bulk exporter for long-running archival pipelines.
+
 ## Privacy
 
 The bundled scripts read the database and run Apple Vision locally. They never write to `chat.db` or upload messages or attachments themselves.
