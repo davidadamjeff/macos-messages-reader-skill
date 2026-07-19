@@ -264,6 +264,45 @@ def decode_typedstream_length(blob: bytes, offset: int) -> tuple[int, int] | Non
     return length, offset + 1 + width
 
 
+def extract_typedstream_attribute_string(blob: bytes | None, attribute: str) -> str | None:
+    if not blob:
+        return None
+    data = bytes(blob)
+    if data.startswith(b"\x1f\x8b"):
+        try:
+            data = gzip.decompress(data)
+        except OSError:
+            pass
+
+    key = attribute.encode("utf-8")
+    search_from = 0
+    while True:
+        key_at = data.find(key, search_from)
+        if key_at < 0:
+            return None
+        value_area = key_at + len(key)
+        for length_at in range(value_area, min(value_area + 24, len(data))):
+            decoded_length = decode_typedstream_length(data, length_at)
+            if decoded_length is None:
+                continue
+            byte_length, text_start = decoded_length
+            text_end = text_start + byte_length
+            if byte_length <= 0 or text_end > len(data):
+                continue
+            try:
+                value = data[text_start:text_end].decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            value = value.strip("\x00\r\n\t ")
+            if value and all(char.isprintable() or char.isspace() for char in value):
+                return value
+        search_from = value_area
+
+
+def extract_audio_transcription(blob: bytes | None) -> str | None:
+    return extract_typedstream_attribute_string(blob, "IMAudioTranscription")
+
+
 def extract_typedstream_nsstring(blob: bytes) -> str | None:
     marker = b"NSString\x01"
     search_end = len(blob)
@@ -583,6 +622,7 @@ def get_messages_between(
         optional_col(msg_cols, "m", "date_read"),
         optional_col(msg_cols, "m", "date_delivered"),
         optional_col(msg_cols, "m", "is_from_me"),
+        optional_col(msg_cols, "m", "is_audio_message"),
         optional_col(msg_cols, "m", "service"),
         optional_col(msg_cols, "m", "handle_id"),
         optional_col(msg_cols, "m", "cache_has_attachments"),
@@ -617,8 +657,11 @@ def get_messages_between(
 
     messages: list[dict[str, object]] = []
     for row in rows:
-        text = row["text"] or extract_attributed_text(row["attributedBody"])
+        is_audio_message = bool(row["is_audio_message"])
+        transcription = extract_audio_transcription(row["attributedBody"]) if is_audio_message else None
+        text = transcription or row["text"] or extract_attributed_text(row["attributedBody"])
         normalized = normalize_text(text)
+        normalized_transcription = normalize_text(transcription)
         tapback = tapback_payload(row["associated_message_type"], row["associated_message_guid"], normalized)
         if tapback:
             normalized = str(tapback["emoji"])
@@ -638,7 +681,11 @@ def get_messages_between(
             "is_from_me": is_from_me,
             "handle": row["handle"],
             "service": row["service"],
+            "message_type": "audio" if is_audio_message else "message",
             "text": normalized,
+            "transcription": normalized_transcription or None,
+            "transcription_source": "apple_messages" if normalized_transcription else None,
+            "transcription_available": bool(normalized_transcription),
             "tapback": tapback,
             "attachments": [],
         }
@@ -903,6 +950,11 @@ def format_text(payload: dict[str, object]) -> str:
 
     for message in payload["messages"]:
         body = message.get("text") or ""
+        if message.get("message_type") == "audio":
+            if message.get("transcription_available"):
+                body = f"[röstmeddelande; Apple-transkribering] {body}".strip()
+            else:
+                body = "[röstmeddelande utan transkribering]"
         tapback = message.get("tapback")
         if tapback and body and str(tapback.get("emoji")) not in body:
             body = f"{tapback.get('emoji')} {body}".strip()
@@ -945,7 +997,11 @@ def build_schema_key() -> dict[str, object]:
             "is_from_me": "True when the local macOS account sent the message.",
             "handle": "Raw phone/email handle from Messages, when available.",
             "service": "iMessage/SMS service label from Messages.",
-            "text": "Decoded message text; common text smileys such as :) and <3 are normalized to emoji.",
+            "message_type": "message for ordinary events or audio for native Messages voice messages.",
+            "text": "Decoded message text; for transcribed voice messages this contains Apple's transcription.",
+            "transcription": "Apple's stored IMAudioTranscription text for a voice message; null when unavailable.",
+            "transcription_source": "apple_messages when the transcription came from the attributed message body.",
+            "transcription_available": "True only when Apple stored a non-empty voice-message transcription.",
             "tapback": "Reaction metadata for tapbacks/custom reactions; null for normal messages.",
             "attachments": "Attachment metadata; image attachments may include local Apple Vision output.",
         },

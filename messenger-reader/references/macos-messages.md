@@ -27,6 +27,12 @@ Messages can retain empty legacy rows in `chat` whose handles suggest a group ev
 
 Some attributed-body payloads may be gzip-compressed. Decompress payloads beginning with the `1f 8b` signature before plist or streamtyped parsing.
 
+## Voice Messages
+
+Native Messages voice notes use `message.is_audio_message = 1`, usually have `message.text` set to the object-replacement character `U+FFFC`, and link to an attachment with UTI `com.apple.coreaudio-format`. When Messages has generated a transcript, it is stored as the UTF-8 `IMAudioTranscription` attribute inside the streamtyped `message.attributedBody` BLOB.
+
+Expose a stored transcript in `text` and in explicit transcription fields. A missing attribute means no Apple transcript is available; ordinary MP3/M4A attachments with `is_audio_message = 0` are audio files, not native voice notes.
+
 ## Permissions
 
 Common blockers:

@@ -1,6 +1,6 @@
 ---
 name: messenger-reader
-description: Read, export, and summarize local macOS Messages/iMessage conversations from ~/Library/Messages/chat.db. Use for recent messages, complete chat history, attachments, local Apple Vision descriptions, attachment extraction, tapbacks/reactions, emoji preservation, or contact-based queries by name, phone, or email.
+description: Read, export, and summarize local macOS Messages/iMessage conversations from ~/Library/Messages/chat.db. Use for recent messages, complete chat history, voice-message transcriptions, attachments, local Apple Vision descriptions, attachment extraction, tapbacks/reactions, emoji preservation, or contact-based queries by name, phone, or email.
 ---
 
 # Messenger Reader
@@ -59,6 +59,7 @@ python3 scripts/messages_query.py --contact "Contact" --resolve-contacts --list-
 - Normalize common text smileys such as `:)`, `;)`, `:D`, `<3`, and `:/` into emoji in the displayed excerpt.
 - Preserve short text and emoji-only SMS from Apple's streamtyped attributed-body format. After an export, verify that message text never contains internal class names such as `NSMutableAttributedString` or `NSAttributedString`.
 - Decode gzip-compressed attributed bodies before parsing plist or streamtyped content.
+- For native voice messages, decode Apple's stored `IMAudioTranscription` from `attributedBody`. Use it as message text and preserve explicit transcription metadata; never invent a transcript when Apple did not store one.
 - When extracting attachments, preserve the original files and write copies under `<attachments_dir>/<contact>/<message_id>/`.
 - In JSON exports, include `schema_key`, `export`, and `participants` at the top of the payload so another reader can understand the file structure without extra notes.
 - Use readable sender names in `sender` and `sender_name`; keep raw phone/email in `handle`.
