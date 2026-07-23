@@ -11,26 +11,44 @@ import plistlib
 import re
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import urllib.parse
+import zipfile
 
 
 APPLE_EPOCH = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
 DEFAULT_DB = "~/Library/Messages/chat.db"
 DEFAULT_ME_NAME = "Me"
+DEFAULT_LIMIT = 10
+DEFAULT_SESSION_GAP_HOURS = 6.0
+DEFAULT_SILENCE_DAYS = 7
+DEFAULT_DOC_TEXT_CHARS = 2000
+# Vision on a full-size photo with accurate OCR measured well over 5s, so the
+# per-item budget is generous; the chunk size caps what one timeout can discard.
+SWIFT_TIMEOUT_PER_ITEM = 30
+SWIFT_CHUNK_SIZE = 20
+SCHEMA_VERSION = "messenger-reader/2-compact"
 ATTACHMENT_MODES = ("none", "vision", "extract", "both")
+OUTPUT_FORMATS = ("compact", "text", "json")
 CONFIG_KEYS = {
     "attachment_mode",
     "attachments_dir",
     "db",
+    "doc_text_chars",
     "format",
     "include_all_matching_chats",
     "include_group_chats",
+    "include_guids",
     "limit",
     "me_name",
     "output_dir",
+    "redact_handles",
     "resolve_contacts",
+    "session_gap_hours",
+    "silence_days",
+    "stats",
 }
 IMAGE_EXTENSIONS = {
     ".avif",
@@ -45,6 +63,7 @@ IMAGE_EXTENSIONS = {
     ".tiff",
     ".webp",
 }
+DOCUMENT_TEXT_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".vcf", ".csv", ".rtf"}
 
 TAPBACKS = {
     2000: ("heart", "❤️"),
@@ -73,6 +92,18 @@ SMILEY_PATTERNS = [
     (re.compile(r"(?<!\S):'\((?!\S)"), "😢"),
 ]
 
+BALLOON_APPS = {
+    "com.apple.messages.URLBalloonProvider": "link",
+    "com.apple.DigitalTouchBalloonProvider": "digital-touch",
+    "com.apple.Handwriting.HandwritingProvider": "handwriting",
+    "com.apple.PassbookUIService.PeerPaymentMessagesExtension": "apple-pay",
+    "com.apple.messages.PollsBalloonProvider": "poll",
+    "com.apple.SharedWithYou.SWHighlightBalloonProvider": "shared-with-you",
+}
+
+REDACTED_PHONE = re.compile(r"(?<!\w)\+?\d[\d\s\-()]{6,}\d(?!\w)")
+REDACTED_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
 
 def eprint(*parts: object) -> None:
     print(*parts, file=sys.stderr)
@@ -96,6 +127,9 @@ def load_config(path: str | None) -> dict[str, object]:
     mode = payload.get("attachment_mode", "none")
     if mode not in ATTACHMENT_MODES:
         raise ValueError("attachment_mode must be one of: " + ", ".join(ATTACHMENT_MODES))
+    output_format = payload.get("format", "compact")
+    if output_format not in OUTPUT_FORMATS:
+        raise ValueError("format must be one of: " + ", ".join(OUTPUT_FORMATS))
     return payload
 
 
@@ -143,9 +177,7 @@ def apple_time_to_datetime(value: int | float | None) -> dt.datetime | None:
         return None
 
     abs_raw = abs(raw)
-    if abs_raw > 10_000_000_000_000:
-        seconds = raw / 1_000_000_000
-    elif abs_raw > 10_000_000_000:
+    if abs_raw > 10_000_000_000:
         seconds = raw / 1_000_000_000
     else:
         seconds = raw
@@ -157,6 +189,19 @@ def iso_local(value: int | float | None) -> str | None:
     if when is None:
         return None
     return when.astimezone().isoformat(timespec="seconds")
+
+
+def local_datetime(value: int | float | None) -> dt.datetime | None:
+    when = apple_time_to_datetime(value)
+    if when is None:
+        return None
+    return when.astimezone()
+
+
+def compact_time(when: dt.datetime | None) -> str | None:
+    if when is None:
+        return None
+    return when.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def display_time(value: int | float | None) -> str:
@@ -197,6 +242,27 @@ def bound_label(value: str | None, fallback: str) -> str:
 
 def today_label() -> str:
     return dt.datetime.now().astimezone().date().isoformat()
+
+
+def redact_identifier(value: str | None) -> str | None:
+    if not value:
+        return value
+    raw = str(value)
+    if "@" in raw:
+        domain = raw.split("@", 1)[1]
+        return f"[email]@{domain}"
+    digits = normalize_phone(raw)
+    if len(digits) >= 4:
+        return f"[phone…{digits[-3:]}]"
+    return "[identifier]"
+
+
+def redact_text(value: str | None) -> str | None:
+    if not value:
+        return value
+    text = REDACTED_EMAIL.sub("[email]", value)
+    text = REDACTED_PHONE.sub("[phone]", text)
+    return text
 
 
 def extract_attributed_text(blob: bytes | None) -> str | None:
@@ -375,16 +441,164 @@ def extract_streamtyped_text(blob: bytes) -> str | None:
 def normalize_text(value: str | None) -> str:
     if not value:
         return ""
-    text = value.replace("\uFFFC", "").strip()
+    text = value.replace("￼", "").strip()
     text = re.sub(r"\s+", " ", text)
     for pattern, replacement in SMILEY_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
 
 
-def list_chats(conn: sqlite3.Connection, query: str | None, limit: int) -> list[dict[str, object]]:
+def decompress_blob(blob: bytes | None) -> bytes | None:
+    if not blob:
+        return None
+    data = bytes(blob)
+    if data.startswith(b"\x1f\x8b"):
+        try:
+            data = gzip.decompress(data)
+        except OSError:
+            return data
+    return data
+
+
+def parse_message_summary_info(blob: bytes | None) -> dict[str, object] | None:
+    """Decode Apple's edit/unsend record stored in message.message_summary_info.
+
+    Retracted (unsent) messages carry a list of removed part indices under "rp".
+    Edited messages carry an edit chain per part under "ec"; each entry holds a
+    typedstream copy of that version in "t". Returns None when neither is present.
+    """
+    data = decompress_blob(blob)
+    if not data:
+        return None
+    try:
+        parsed = plistlib.loads(data)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    result: dict[str, object] = {}
+    retracted = parsed.get("rp")
+    if isinstance(retracted, (list, tuple)) and len(retracted) > 0:
+        result["unsent"] = True
+
+    edit_chain = parsed.get("ec")
+    versions: list[str] = []
+    if isinstance(edit_chain, dict):
+        for entries in edit_chain.values():
+            if not isinstance(entries, (list, tuple)):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                text = entry.get("t")
+                if isinstance(text, (bytes, bytearray)):
+                    decoded = normalize_text(extract_attributed_text(bytes(text)))
+                    if decoded:
+                        versions.append(decoded)
+    if versions:
+        deduped = list(dict.fromkeys(versions))
+        result["edit_versions"] = deduped
+    return result or None
+
+
+def parse_balloon_payload(blob: bytes | None) -> dict[str, object] | None:
+    """Best-effort read of a rich-link/app balloon payload (NSKeyedArchiver plist)."""
+    data = decompress_blob(blob)
+    if not data:
+        return None
+    try:
+        parsed = plistlib.loads(data)
+    except Exception:
+        return None
+
+    strings: list[str] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, str):
+            strings.append(value)
+        elif isinstance(value, dict):
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child)
+
+    walk(parsed)
+    url = next((item for item in strings if item.startswith(("http://", "https://"))), None)
+    if not url:
+        # No link means this is some other balloon (Find My, Apple Pay, a poll).
+        # Its payload keys are not a title, so emit nothing rather than guessing.
+        return None
+
+    titles = [item.strip() for item in strings if is_link_title(item)]
+    payload: dict[str, object] = {"url": url}
+    if titles:
+        payload["title"] = max(titles, key=len)
+    return payload
+
+
+def is_link_title(value: str) -> bool:
+    """Reject archiver internals that would otherwise win the title on length alone.
+
+    Real preview titles read like prose. The things that beat them in observed
+    payloads are single CamelCase tokens (NSKeyedArchiver,
+    RichLinkImageAttachmentSubstitute), MIME types (image/vnd.microsoft.icon) and
+    query fragments (?FindMyMessagePayloadVersionKey=v0). The discriminator that
+    separates all of them from prose is: no spaces plus multiple capital humps.
+    """
+    text = value.strip()
+    if not (4 <= len(text) <= 300) or not any(char.isalpha() for char in text):
+        return False
+    if text.startswith(("$", "?", "http://", "https://")):
+        return False
+    if re.match(r"^NS[A-Z]", text):
+        return False
+    if re.fullmatch(r"[\w.+-]+/[\w.+-]+", text):
+        return False
+    if re.search(r"RichLink|PayloadVersion|AttachmentSubstitute|MessagePayload|Key$", text):
+        return False
+    if " " not in text and len(re.findall(r"[A-Z]", text[1:])) >= 2:
+        return False
+    return True
+
+
+def normalize_expressive(style_id: str | None) -> str | None:
+    if not style_id:
+        return None
+    raw = str(style_id)
+    for prefix in ("com.apple.MobileSMS.expressivesend.", "com.apple.messages.effect.CK"):
+        if raw.startswith(prefix):
+            name = raw[len(prefix) :]
+            if name.endswith("Effect"):
+                name = name[: -len("Effect")]
+            return name.lower()
+    return raw.rsplit(".", 1)[-1].lower() or None
+
+
+def normalize_balloon(bundle_id: str | None) -> str | None:
+    if not bundle_id:
+        return None
+    raw = str(bundle_id)
+    if raw in BALLOON_APPS:
+        return BALLOON_APPS[raw]
+    if ":" in raw:
+        raw = raw.split(":", 1)[1]
+    return raw.rsplit(".", 1)[-1].lower() or None
+
+
+def list_chats(
+    conn: sqlite3.Connection,
+    query: str | None,
+    limit: int | None,
+    chat_ids: list[int] | None = None,
+) -> list[dict[str, object]]:
     clauses: list[str] = []
     params: list[object] = []
+    if chat_ids:
+        placeholders = ",".join("?" for _ in chat_ids)
+        clauses.append(f"c.ROWID IN ({placeholders})")
+        params.extend(int(item) for item in chat_ids)
     if query:
         needle = f"%{query.lower()}%"
         normalized_phone = normalize_phone(query)
@@ -411,6 +625,10 @@ def list_chats(conn: sqlite3.Connection, query: str | None, limit: int) -> list[
             params.extend([f"%{phone_tail}", f"%{phone_tail}"])
 
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
+    limit_clause = ""
+    if limit is not None and limit > 0:
+        limit_clause = "LIMIT ?"
+        params.append(limit)
     sql = f"""
         SELECT
             c.ROWID AS chat_id,
@@ -430,9 +648,8 @@ def list_chats(conn: sqlite3.Connection, query: str | None, limit: int) -> list[
         GROUP BY c.ROWID
         HAVING COUNT(DISTINCT cmj.message_id) > 0
         ORDER BY last_date DESC, c.ROWID DESC
-        LIMIT ?
+        {limit_clause}
     """
-    params.append(limit)
     return [chat_from_row(row) for row in conn.execute(sql, params)]
 
 
@@ -533,7 +750,7 @@ def chat_is_one_to_one(chat: dict[str, object]) -> bool:
 def find_chats(
     conn: sqlite3.Connection,
     query: str | None,
-    limit: int,
+    limit: int | None,
     resolve_contacts: bool,
 ) -> tuple[list[dict[str, object]], list[str]]:
     notes: list[str] = []
@@ -551,7 +768,7 @@ def find_chats(
             notes.append("No macOS Contacts identifiers found; query by phone/email may be required.")
         return direct, notes
 
-    candidates = [chat for chat in list_chats(conn, None, 2000) if chat_has_messages(chat)]
+    candidates = [chat for chat in list_chats(conn, None, None) if chat_has_messages(chat)]
     matched = [chat for chat in candidates if chat_matches_identifiers(chat, identifiers)]
     combined = unique_chats(direct + matched)
     combined.sort(key=lambda item: str(item.get("last_date") or ""), reverse=True)
@@ -559,27 +776,14 @@ def find_chats(
         notes.append("Contacts resolved, but none of those identifiers matched a Messages chat.")
     elif len(combined) > len(direct):
         notes.append("Included additional chats matched through macOS Contacts identifiers.")
-    return combined[:limit], notes
+    if limit is not None and limit > 0:
+        return combined[:limit], notes
+    return combined, notes
 
 
 def get_chat(conn: sqlite3.Connection, chat_id: int) -> dict[str, object] | None:
-    rows = [
-        chat
-        for chat in list_chats(conn, None, 5000)
-        if int(chat["chat_id"]) == int(chat_id)
-    ]
+    rows = list_chats(conn, None, None, chat_ids=[int(chat_id)])
     return rows[0] if rows else None
-
-
-def get_chats(conn: sqlite3.Connection, chat_ids: list[int]) -> list[dict[str, object]]:
-    if not chat_ids:
-        return []
-    wanted = {int(chat_id) for chat_id in chat_ids}
-    return [chat for chat in list_chats(conn, None, 5000) if int(chat["chat_id"]) in wanted]
-
-
-def get_messages(conn: sqlite3.Connection, chat_id: int, limit: int) -> list[dict[str, object]]:
-    return get_messages_between(conn, chat_id, limit, None, None, DEFAULT_ME_NAME, None)
 
 
 def datetime_to_apple_ns(value: dt.datetime) -> int:
@@ -587,15 +791,21 @@ def datetime_to_apple_ns(value: dt.datetime) -> int:
 
 
 def parse_local_date_bound(value: str | None, end_of_day: bool = False) -> int | None:
+    """Convert a local date/datetime to Apple nanoseconds.
+
+    A bare date used as an upper bound covers the whole day: the returned value is
+    one nanosecond before the next local midnight, so messages sent in the final
+    second of the day are still included.
+    """
     if not value:
         return None
     raw = value.strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
         parsed_date = dt.date.fromisoformat(raw)
         if end_of_day:
-            local_dt = dt.datetime.combine(parsed_date, dt.time.max.replace(microsecond=0)).astimezone()
-        else:
-            local_dt = dt.datetime.combine(parsed_date, dt.time.min).astimezone()
+            next_midnight = dt.datetime.combine(parsed_date + dt.timedelta(days=1), dt.time.min).astimezone()
+            return datetime_to_apple_ns(next_midnight) - 1
+        local_dt = dt.datetime.combine(parsed_date, dt.time.min).astimezone()
         return datetime_to_apple_ns(local_dt)
     parsed = dt.datetime.fromisoformat(raw)
     if parsed.tzinfo is None:
@@ -611,6 +821,8 @@ def get_messages_between(
     date_to_ns: int | None,
     me_name: str,
     contact_name: str | None,
+    handle_names: dict[str, str] | None = None,
+    is_group: bool = False,
 ) -> list[dict[str, object]]:
     msg_cols = table_columns(conn, "message")
     select_cols = [
@@ -621,6 +833,7 @@ def get_messages_between(
         optional_col(msg_cols, "m", "date"),
         optional_col(msg_cols, "m", "date_read"),
         optional_col(msg_cols, "m", "date_delivered"),
+        optional_col(msg_cols, "m", "date_edited"),
         optional_col(msg_cols, "m", "is_from_me"),
         optional_col(msg_cols, "m", "is_audio_message"),
         optional_col(msg_cols, "m", "service"),
@@ -628,9 +841,15 @@ def get_messages_between(
         optional_col(msg_cols, "m", "cache_has_attachments"),
         optional_col(msg_cols, "m", "associated_message_guid"),
         optional_col(msg_cols, "m", "associated_message_type"),
-        "h.id AS handle",
+        optional_col(msg_cols, "m", "thread_originator_guid"),
+        optional_col(msg_cols, "m", "message_summary_info"),
+        optional_col(msg_cols, "m", "expressive_send_style_id"),
+        optional_col(msg_cols, "m", "balloon_bundle_id"),
+        optional_col(msg_cols, "m", "payload_data"),
+        "h.id AS handle" if "handle_id" in msg_cols else "NULL AS handle",
         "cmj.message_date AS chat_message_date",
     ]
+    handle_join = "LEFT JOIN handle h ON h.ROWID = m.handle_id" if "handle_id" in msg_cols else ""
     where = ["cmj.chat_id = ?"]
     params: list[object] = [chat_id]
     if date_from_ns is not None:
@@ -647,7 +866,7 @@ def get_messages_between(
         SELECT {", ".join(select_cols)}
         FROM message m
         JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-        LEFT JOIN handle h ON h.ROWID = m.handle_id
+        {handle_join}
         WHERE {" AND ".join(where)}
         ORDER BY COALESCE(m.date, cmj.message_date) DESC, m.ROWID DESC
         {limit_clause}
@@ -655,6 +874,7 @@ def get_messages_between(
     rows = list(conn.execute(sql, params))
     rows.reverse()
 
+    handle_names = handle_names or {}
     messages: list[dict[str, object]] = []
     for row in rows:
         is_audio_message = bool(row["is_audio_message"])
@@ -666,27 +886,44 @@ def get_messages_between(
         if tapback:
             normalized = str(tapback["emoji"])
         is_from_me = bool(row["is_from_me"])
-        remote_name = contact_name or row["handle"] or "Andra"
-        sender_name = me_name if is_from_me else remote_name
+        handle = row["handle"]
+        if is_group:
+            remote_name = handle_names.get(str(handle)) or handle or contact_name or "Andra"
+        else:
+            remote_name = contact_name or handle_names.get(str(handle)) or handle or "Andra"
+        sender_name = me_name if is_from_me else str(remote_name)
+
+        summary = parse_message_summary_info(row["message_summary_info"])
+        sent_at = local_datetime(row["date"] if row["date"] is not None else row["chat_message_date"])
+        read_at = local_datetime(row["date_read"])
+        delivered_at = local_datetime(row["date_delivered"])
+        edited_at = local_datetime(row["date_edited"])
 
         message = {
             "message_id": row["message_id"],
             "chat_id": chat_id,
             "guid": row["guid"],
-            "date": iso_local(row["date"] if row["date"] is not None else row["chat_message_date"]),
+            "dt": sent_at,
+            "date": sent_at.isoformat(timespec="seconds") if sent_at else None,
             "display_date": display_time(row["date"] if row["date"] is not None else row["chat_message_date"]),
             "sender": sender_name,
-            "sender_name": sender_name,
-            "sender_role": "me" if is_from_me else "contact",
             "is_from_me": is_from_me,
-            "handle": row["handle"],
+            "handle": handle,
             "service": row["service"],
             "message_type": "audio" if is_audio_message else "message",
             "text": normalized,
             "transcription": normalized_transcription or None,
-            "transcription_source": "apple_messages" if normalized_transcription else None,
-            "transcription_available": bool(normalized_transcription),
             "tapback": tapback,
+            "thread_originator_guid": row["thread_originator_guid"],
+            "read_at": read_at,
+            "delivered_at": delivered_at,
+            "edited_at": edited_at,
+            "edit_versions": (summary or {}).get("edit_versions"),
+            "unsent": bool((summary or {}).get("unsent")),
+            "expressive": normalize_expressive(row["expressive_send_style_id"]),
+            "balloon": normalize_balloon(row["balloon_bundle_id"]),
+            "balloon_payload": parse_balloon_payload(row["payload_data"]) if row["balloon_bundle_id"] else None,
+            "reactions": [],
             "attachments": [],
         }
         messages.append(message)
@@ -801,7 +1038,7 @@ def message_identity(message: dict[str, object]) -> tuple[str, object]:
         return "rowid", int(message_id)
     return "content", (
         message.get("date"),
-        message.get("sender_role"),
+        message.get("is_from_me"),
         message.get("handle"),
         message.get("text"),
     )
@@ -819,6 +1056,361 @@ def deduplicate_messages(messages: list[dict[str, object]]) -> list[dict[str, ob
     return unique
 
 
+def fold_reactions(
+    messages: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Move tapbacks out of the timeline and onto the message they react to.
+
+    A reaction is an annotation on a turn, not a turn of its own. Removal events
+    (associated_message_type 3000-3005) cancel the matching reaction from the same
+    sender. Reactions whose target is outside the exported window are returned
+    separately so nothing is dropped silently.
+    """
+    by_guid: dict[str, dict[str, object]] = {}
+    for message in messages:
+        guid = str(message.get("guid") or "").strip()
+        if guid:
+            by_guid[guid] = message
+
+    timeline: list[dict[str, object]] = []
+    pending: list[tuple[dict[str, object], dict[str, object]]] = []
+    orphans: list[dict[str, object]] = []
+
+    for message in messages:
+        tapback = message.get("tapback")
+        if not tapback:
+            timeline.append(message)
+            continue
+        pending.append((message, dict(tapback)))
+
+    for message, tapback in pending:
+        target_guid = str(tapback.get("target_guid") or "")
+        target = by_guid.get(target_guid)
+        base_type = int(tapback.get("type") or 0)
+        removed = bool(tapback.get("removed"))
+        emoji = str(tapback.get("emoji") or "")
+        if removed and emoji.startswith("removed "):
+            emoji = emoji[len("removed ") :]
+        entry = {
+            "by": message.get("sender"),
+            "emoji": emoji,
+            "name": tapback.get("name"),
+            "dt": message.get("dt"),
+            "removed": removed,
+            "base_type": base_type - 1000 if removed else base_type,
+        }
+        if target is None:
+            orphans.append(
+                {
+                    "by": message.get("sender"),
+                    "emoji": emoji,
+                    "t": compact_time(message.get("dt")),
+                    "target_guid": target_guid or None,
+                }
+            )
+            continue
+        target.setdefault("reactions", []).append(entry)
+
+    for message in timeline:
+        reactions = message.get("reactions") or []
+        if not reactions:
+            continue
+        latest: dict[tuple[str, int], dict[str, object]] = {}
+        for entry in sorted(reactions, key=lambda item: item.get("dt") or dt.datetime.min.replace(tzinfo=dt.timezone.utc)):
+            key = (str(entry.get("by")), int(entry.get("base_type") or 0))
+            latest[key] = entry
+        message["reactions"] = [
+            {"by": entry["by"], "emoji": entry["emoji"], "t": compact_time(entry.get("dt"))}
+            for entry in latest.values()
+            if not entry.get("removed")
+        ]
+    return timeline, orphans
+
+
+def resolve_threads(messages: list[dict[str, object]]) -> None:
+    by_guid = {
+        str(message.get("guid")): int(message["message_id"])
+        for message in messages
+        if message.get("guid")
+    }
+    for message in messages:
+        origin = str(message.get("thread_originator_guid") or "").strip()
+        if not origin:
+            continue
+        origin = origin.replace("p:0/", "").replace("bp:0/", "")
+        target = by_guid.get(origin)
+        if target is not None and target != int(message["message_id"]):
+            message["reply_to"] = target
+
+
+def compute_timing(messages: list[dict[str, object]]) -> None:
+    """Annotate turn changes with reply latency and outgoing messages with read latency."""
+    previous: dict[str, object] | None = None
+    for message in messages:
+        current_dt = message.get("dt")
+        if previous is not None and isinstance(current_dt, dt.datetime):
+            previous_dt = previous.get("dt")
+            if (
+                isinstance(previous_dt, dt.datetime)
+                and previous.get("sender") != message.get("sender")
+            ):
+                delta = (current_dt - previous_dt).total_seconds()
+                if delta >= 0:
+                    message["reply_after_s"] = int(round(delta))
+        read_at = message.get("read_at")
+        if isinstance(read_at, dt.datetime) and isinstance(current_dt, dt.datetime):
+            delta = (read_at - current_dt).total_seconds()
+            if delta > 0:
+                message["read_after_s"] = int(round(delta))
+        previous = message
+
+
+def build_sessions(messages: list[dict[str, object]], gap_hours: float) -> list[dict[str, object]]:
+    """Group messages into bursts separated by at least gap_hours of silence."""
+    sessions: list[dict[str, object]] = []
+    gap = dt.timedelta(hours=gap_hours)
+    current: list[dict[str, object]] = []
+    previous_end: dt.datetime | None = None
+
+    def close(bucket: list[dict[str, object]], gap_before: dt.timedelta | None) -> None:
+        if not bucket:
+            return
+        start = bucket[0].get("dt")
+        end = bucket[-1].get("dt")
+        counts: dict[str, int] = {}
+        for item in bucket:
+            sender = str(item.get("sender"))
+            counts[sender] = counts.get(sender, 0) + 1
+        session = {
+            "n": len(sessions) + 1,
+            "start": compact_time(start),
+            "end": compact_time(end),
+            "ids": [int(bucket[0]["message_id"]), int(bucket[-1]["message_id"])],
+            "count": len(bucket),
+            "by_sender": counts,
+            "opened_by": bucket[0].get("sender"),
+            "closed_by": bucket[-1].get("sender"),
+        }
+        if gap_before is not None:
+            session["gap_before_h"] = round(gap_before.total_seconds() / 3600, 1)
+        if isinstance(start, dt.datetime) and isinstance(end, dt.datetime):
+            session["duration_min"] = round((end - start).total_seconds() / 60, 1)
+        sessions.append(session)
+
+    gap_before: dt.timedelta | None = None
+    for message in messages:
+        when = message.get("dt")
+        if not isinstance(when, dt.datetime):
+            continue
+        if previous_end is not None and when - previous_end >= gap:
+            close(current, gap_before)
+            gap_before = when - previous_end
+            current = []
+        current.append(message)
+        previous_end = when
+    close(current, gap_before)
+    return sessions
+
+
+def percentile(values: list[float], fraction: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(fraction * (len(ordered) - 1)))))
+    return ordered[index]
+
+
+def build_stats(
+    messages: list[dict[str, object]],
+    sessions: list[dict[str, object]],
+    orphan_reactions: list[dict[str, object]],
+    silence_days: int,
+    session_gap_hours: float = DEFAULT_SESSION_GAP_HOURS,
+) -> dict[str, object]:
+    senders = list(dict.fromkeys(str(message.get("sender")) for message in messages))
+    totals = {sender: 0 for sender in senders}
+    words = {sender: 0 for sender in senders}
+    chars = {sender: 0 for sender in senders}
+    reply_latency: dict[str, list[float]] = {sender: [] for sender in senders}
+    read_latency: dict[str, list[float]] = {sender: [] for sender in senders}
+    reactions_given: dict[str, dict[str, int]] = {}
+    by_month: dict[str, dict[str, int]] = {}
+    by_hour: dict[str, dict[str, int]] = {}
+    by_weekday: dict[str, dict[str, int]] = {}
+    # A gap that spans a session boundary is a silence, not a slow reply. Counting it
+    # would let one overnight gap dominate the median.
+    session_gap_cap = session_gap_hours * 3600
+    attachment_status = {
+        "images": 0,
+        "vision_ok": 0,
+        "vision_failed": 0,
+        "file_missing": 0,
+        "no_local_path": 0,
+        "vision_not_run": 0,
+        "text_extracted": 0,
+    }
+    attachments = 0
+    reaction_count = 0
+    voice = 0
+    voice_transcribed = 0
+    edited = 0
+    unsent = 0
+    threaded = 0
+
+    for message in messages:
+        sender = str(message.get("sender"))
+        totals[sender] = totals.get(sender, 0) + 1
+        text = str(message.get("text") or "")
+        words[sender] = words.get(sender, 0) + len(text.split())
+        chars[sender] = chars.get(sender, 0) + len(text)
+        for attachment in message.get("attachments") or []:
+            if not isinstance(attachment, dict):
+                continue
+            attachments += 1
+            if attachment.get("is_image"):
+                attachment_status["images"] += 1
+                vision = attachment.get("vision")
+                if not attachment.get("path"):
+                    # attachment.filename is NULL: Messages never stored a local file.
+                    attachment_status["no_local_path"] += 1
+                elif isinstance(vision, dict) and vision.get("ok"):
+                    attachment_status["vision_ok"] += 1
+                elif isinstance(vision, dict) and "not found" in str(vision.get("error", "")):
+                    attachment_status["file_missing"] += 1
+                elif vision is not None:
+                    attachment_status["vision_failed"] += 1
+                else:
+                    attachment_status["vision_not_run"] += 1
+            elif attachment.get("text"):
+                attachment_status["text_extracted"] += 1
+        for reaction in message.get("reactions") or []:
+            reaction_count += 1
+            actor = str(reaction.get("by"))
+            emoji = str(reaction.get("emoji"))
+            reactions_given.setdefault(actor, {})
+            reactions_given[actor][emoji] = reactions_given[actor].get(emoji, 0) + 1
+        if message.get("message_type") == "audio":
+            voice += 1
+            if message.get("transcription"):
+                voice_transcribed += 1
+        if message.get("edit_versions"):
+            edited += 1
+        if message.get("unsent"):
+            unsent += 1
+        if message.get("reply_to"):
+            threaded += 1
+        if isinstance(message.get("reply_after_s"), int) and message["reply_after_s"] < session_gap_cap:
+            reply_latency.setdefault(sender, []).append(float(message["reply_after_s"]))
+        if isinstance(message.get("read_after_s"), int):
+            read_latency.setdefault(sender, []).append(float(message["read_after_s"]))
+        when = message.get("dt")
+        if isinstance(when, dt.datetime):
+            month = when.strftime("%Y-%m")
+            by_month.setdefault(month, {})
+            by_month[month][sender] = by_month[month].get(sender, 0) + 1
+            hour = when.strftime("%H")
+            by_hour.setdefault(hour, {})
+            by_hour[hour][sender] = by_hour[hour].get(sender, 0) + 1
+            weekday = when.strftime("%a")
+            by_weekday.setdefault(weekday, {})
+            by_weekday[weekday][sender] = by_weekday[weekday].get(sender, 0) + 1
+
+    silences: list[dict[str, object]] = []
+    threshold = dt.timedelta(days=silence_days)
+    previous: dict[str, object] | None = None
+    for message in messages:
+        when = message.get("dt")
+        if previous is not None and isinstance(when, dt.datetime):
+            previous_dt = previous.get("dt")
+            if isinstance(previous_dt, dt.datetime) and when - previous_dt >= threshold:
+                silences.append(
+                    {
+                        "from": compact_time(previous_dt),
+                        "to": compact_time(when),
+                        "days": round((when - previous_dt).total_seconds() / 86400, 1),
+                        "last_before": previous.get("sender"),
+                        "first_after": message.get("sender"),
+                    }
+                )
+        previous = message
+
+    first_dt = next((m.get("dt") for m in messages if isinstance(m.get("dt"), dt.datetime)), None)
+    last_dt = next((m.get("dt") for m in reversed(messages) if isinstance(m.get("dt"), dt.datetime)), None)
+
+    def latency_summary(pool: dict[str, list[float]]) -> dict[str, object]:
+        summary: dict[str, object] = {}
+        for sender, values in pool.items():
+            if not values:
+                continue
+            summary[sender] = {
+                "n": len(values),
+                "median_s": int(statistics.median(values)),
+                "p90_s": int(percentile(values, 0.9) or 0),
+            }
+        return summary
+
+    opened_by: dict[str, int] = {}
+    closed_by: dict[str, int] = {}
+    for session in sessions:
+        opened_by[str(session.get("opened_by"))] = opened_by.get(str(session.get("opened_by")), 0) + 1
+        closed_by[str(session.get("closed_by"))] = closed_by.get(str(session.get("closed_by")), 0) + 1
+
+    stats: dict[str, object] = {
+        "span": {
+            "first": compact_time(first_dt),
+            "last": compact_time(last_dt),
+            "days": round((last_dt - first_dt).total_seconds() / 86400, 1) if first_dt and last_dt else None,
+        },
+        "totals": {
+            "messages": len(messages),
+            "by_sender": totals,
+            "attachments": attachments,
+            "reactions": reaction_count,
+            "orphan_reactions": len(orphan_reactions),
+            "voice_messages": voice,
+            "voice_transcribed": voice_transcribed,
+            "edited": edited,
+            "unsent": unsent,
+            "threaded_replies": threaded,
+        },
+        "attachment_coverage": dict(
+            attachment_status,
+            note=(
+                "The five image buckets sum to images. file_missing (iCloud-offloaded or deleted) "
+                "and no_local_path (Messages stored no file) are normal, not export errors; "
+                "vision_failed is a real problem."
+            ),
+        ),
+        "words_by_sender": words,
+        "avg_chars_by_sender": {
+            sender: round(chars[sender] / totals[sender], 1) for sender in totals if totals[sender]
+        },
+        "reply_latency": {
+            "note": (
+                f"Seconds to answer the other person, counted only for gaps under the "
+                f"{session_gap_hours}h session threshold; longer gaps are listed as silences."
+            ),
+            "by_sender": latency_summary(reply_latency),
+        },
+        "read_latency": {
+            "note": "Seconds between sending and the recipient reading it, where Messages recorded a read receipt.",
+            "by_sender": latency_summary(read_latency),
+        },
+        "sessions": {
+            "count": len(sessions),
+            "median_messages": int(statistics.median([s["count"] for s in sessions])) if sessions else None,
+            "opened_by": opened_by,
+            "closed_by": closed_by,
+        },
+        "silences": silences,
+        "reactions_given": reactions_given,
+        "by_month": by_month,
+        "by_weekday": by_weekday,
+        "by_hour": by_hour,
+    }
+    return stats
+
+
 def is_image_attachment(path: str | None, mime_type: str | None, uti: str | None) -> bool:
     if mime_type and str(mime_type).lower().startswith("image/"):
         return True
@@ -829,40 +1421,182 @@ def is_image_attachment(path: str | None, mime_type: str | None, uti: str | None
     return False
 
 
-def describe_image(path: str) -> dict[str, object] | None:
-    if not os.path.exists(path):
-        return {"ok": False, "error": f"File not found: {path}"}
-    script = Path(__file__).with_name("vision_describe.swift")
+def swift_command(script_name: str) -> list[str] | None:
+    script = Path(__file__).with_name(script_name)
     swift = shutil.which("swift")
     xcrun = shutil.which("xcrun")
     if swift:
-        cmd = [swift, str(script), path]
-    elif xcrun:
-        cmd = [xcrun, "swift", str(script), path]
-    else:
-        return {"ok": False, "error": "Swift command not found; install Apple Command Line Tools."}
+        return [swift, str(script)]
+    if xcrun:
+        return [xcrun, "swift", str(script)]
+    return None
+
+
+def run_swift_chunk(script_name: str, cmd: list[str], paths: list[str], timeout: int) -> dict[str, dict[str, object]]:
     try:
-        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=60, check=False)
+        proc = subprocess.run(
+            cmd + ["--stdin"],
+            input="\n".join(paths),
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "Apple Vision timed out."}
+        return {path: {"ok": False, "error": f"{script_name} timed out."} for path in paths}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-    if proc.returncode != 0 and not proc.stdout.strip():
-        return {"ok": False, "error": proc.stderr.strip() or f"Vision exited {proc.returncode}"}
+        return {path: {"ok": False, "error": str(exc)} for path in paths}
+
     try:
-        return json.loads(proc.stdout)
+        payload = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return {"ok": False, "error": proc.stderr.strip() or proc.stdout.strip()}
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"{script_name} produced no JSON"
+        return {path: {"ok": False, "error": detail} for path in paths}
+
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        results = [payload] if isinstance(payload, dict) else []
+    by_path: dict[str, dict[str, object]] = {}
+    for index, item in enumerate(results):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("path") or (paths[index] if index < len(paths) else ""))
+        by_path[key] = item
+    return by_path
+
+
+def run_swift_batch(
+    script_name: str,
+    paths: list[str],
+    timeout_per_item: int = SWIFT_TIMEOUT_PER_ITEM,
+    chunk_size: int = SWIFT_CHUNK_SIZE,
+) -> dict[str, dict[str, object]]:
+    """Run a Swift helper over many paths, a chunk of files per process.
+
+    Interpreting a Swift script costs about half a second of startup, so one
+    process per file wastes minutes on a large export. One process for everything
+    is worse in a different way: a single slow file can time the batch out and
+    discard every result with it. Chunking keeps the startup saving while capping
+    what one timeout can cost.
+    """
+    if not paths:
+        return {}
+    cmd = swift_command(script_name)
+    if cmd is None:
+        error = {"ok": False, "error": "Swift command not found; install Apple Command Line Tools."}
+        return {path: dict(error) for path in paths}
+
+    by_path: dict[str, dict[str, object]] = {}
+    for start in range(0, len(paths), chunk_size):
+        chunk = paths[start : start + chunk_size]
+        timeout = max(60, timeout_per_item * len(chunk))
+        by_path.update(run_swift_chunk(script_name, cmd, chunk, timeout))
+    for path in paths:
+        by_path.setdefault(path, {"ok": False, "error": f"{script_name} returned no result."})
+    return by_path
 
 
 def add_vision_descriptions(messages: list[dict[str, object]]) -> None:
+    targets: list[str] = []
     for message in messages:
         for attachment in message.get("attachments", []):
             if not isinstance(attachment, dict):
                 continue
             path = attachment.get("path")
             if attachment.get("is_image") and isinstance(path, str):
-                attachment["vision"] = describe_image(path)
+                if os.path.exists(path):
+                    targets.append(path)
+                else:
+                    attachment["vision"] = {"ok": False, "error": f"File not found: {path}"}
+    if not targets:
+        return
+    results = run_swift_batch("vision_describe.swift", list(dict.fromkeys(targets)))
+    for message in messages:
+        for attachment in message.get("attachments", []):
+            if not isinstance(attachment, dict) or "vision" in attachment:
+                continue
+            path = attachment.get("path")
+            if attachment.get("is_image") and isinstance(path, str):
+                attachment["vision"] = results.get(path)
+
+
+def is_document_attachment(path: str | None, mime_type: str | None, uti: str | None) -> bool:
+    blob = f"{mime_type or ''} {uti or ''}".lower()
+    if "pdf" in blob or "vcard" in blob or "wordprocessingml" in blob:
+        return True
+    if blob.startswith("text/") or "text/" in blob:
+        return True
+    if path and Path(path).suffix.lower() in DOCUMENT_TEXT_EXTENSIONS:
+        return True
+    return False
+
+
+def read_docx_text(path: str, limit: int) -> str | None:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    parts = re.findall(r"<w:t[^>]*>(.*?)</w:t>", xml, re.DOTALL)
+    text = " ".join(re.sub(r"<[^>]+>", "", part) for part in parts)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit] if text else None
+
+
+def read_plain_text(path: str, limit: int) -> str | None:
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return None
+    text = re.sub(r"\s+", " ", raw).strip()
+    return text[:limit] if text else None
+
+
+def add_document_text(messages: list[dict[str, object]], limit: int) -> None:
+    """Pull readable text out of PDF/DOCX/text attachments so they are not opaque."""
+    pdf_targets: list[str] = []
+    for message in messages:
+        for attachment in message.get("attachments", []):
+            if not isinstance(attachment, dict):
+                continue
+            path = attachment.get("path")
+            if not isinstance(path, str) or attachment.get("is_image"):
+                continue
+            if not is_document_attachment(path, attachment.get("mime_type"), attachment.get("uti")):
+                continue
+            if not os.path.exists(path):
+                continue
+            suffix = Path(path).suffix.lower()
+            blob = f"{attachment.get('mime_type') or ''} {attachment.get('uti') or ''}".lower()
+            if suffix == ".pdf" or "pdf" in blob:
+                pdf_targets.append(path)
+            elif suffix == ".docx" or "wordprocessingml" in blob:
+                text = read_docx_text(path, limit)
+                if text:
+                    attachment["text"] = text
+            else:
+                text = read_plain_text(path, limit)
+                if text:
+                    attachment["text"] = text
+
+    if not pdf_targets:
+        return
+    results = run_swift_batch("doc_text.swift", list(dict.fromkeys(pdf_targets)))
+    for message in messages:
+        for attachment in message.get("attachments", []):
+            if not isinstance(attachment, dict) or "text" in attachment:
+                continue
+            path = attachment.get("path")
+            if not isinstance(path, str):
+                continue
+            payload = results.get(path)
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                continue
+            text = str(payload.get("text") or "").strip()
+            if text:
+                attachment["text"] = text[:limit]
+                if payload.get("pages"):
+                    attachment["pages"] = payload["pages"]
 
 
 def effective_attachment_mode(mode: str, describe_images: bool) -> str:
@@ -885,9 +1619,11 @@ def extract_attachments(
     messages: list[dict[str, object]],
     destination_dir: str,
     contact_name: str,
+    relative_to: str | None = None,
 ) -> None:
     root = Path(expand_local_path(destination_dir) or destination_dir).resolve()
     contact_dir = root / safe_filename_part(contact_name)
+    base = Path(expand_local_path(relative_to) or relative_to).resolve() if relative_to else None
     for message in messages:
         message_id = int(message.get("message_id") or 0)
         for attachment in message.get("attachments", []):
@@ -909,148 +1645,287 @@ def extract_attachments(
             try:
                 shutil.copy2(source, target)
                 attachment["exported_path"] = str(target)
+                if base is not None:
+                    try:
+                        attachment["exported_rel"] = os.path.relpath(target, base)
+                    except ValueError:
+                        pass
             except OSError as exc:
                 attachment["extraction_error"] = str(exc)
 
 
-def vision_summary(payload: dict[str, object] | None) -> str:
-    if not payload:
-        return ""
+def compact_vision(payload: dict[str, object] | None) -> dict[str, object] | None:
+    if not isinstance(payload, dict):
+        return None
     if not payload.get("ok"):
-        return f"Vision: {payload.get('error', 'failed')}"
-    parts: list[str] = []
+        error = payload.get("error")
+        return {"error": str(error)} if error else None
+    compact: dict[str, object] = {}
     labels = payload.get("labels")
-    if isinstance(labels, list) and labels:
-        names = [str(item.get("label")) for item in labels[:4] if isinstance(item, dict)]
+    if isinstance(labels, list):
+        names = [str(item.get("label")) for item in labels[:4] if isinstance(item, dict) and item.get("label")]
         if names:
-            parts.append("troligen " + ", ".join(names))
+            compact["labels"] = names
     texts = payload.get("texts")
-    if isinstance(texts, list) and texts:
-        snippets = [str(item.get("text")) for item in texts[:3] if isinstance(item, dict)]
+    if isinstance(texts, list):
+        snippets = [str(item.get("text")) for item in texts[:6] if isinstance(item, dict) and item.get("text")]
         if snippets:
-            parts.append('text: "' + " / ".join(snippets) + '"')
+            compact["ocr"] = snippets
     face_count = payload.get("face_count")
     if isinstance(face_count, int) and face_count > 0:
-        parts.append(f"{face_count} ansikte{'n' if face_count != 1 else ''}")
-    return "; ".join(parts)
+        compact["faces"] = face_count
+    return compact or None
 
 
-def format_text(payload: dict[str, object]) -> str:
-    chat = payload["chat"]
-    lines = [
-        f"Chat: {chat['title']} ({chat['service_name'] or 'unknown service'})",
-    ]
-    handles = chat.get("handles")
-    if handles:
-        lines.append("Deltagare: " + ", ".join(str(item) for item in handles))
-    notes = payload.get("notes") or []
-    for note in notes:
-        lines.append(f"Obs: {note}")
-    lines.append("")
-
-    for message in payload["messages"]:
-        body = message.get("text") or ""
-        if message.get("message_type") == "audio":
-            if message.get("transcription_available"):
-                body = f"[röstmeddelande; Apple-transkribering] {body}".strip()
-            else:
-                body = "[röstmeddelande utan transkribering]"
-        tapback = message.get("tapback")
-        if tapback and body and str(tapback.get("emoji")) not in body:
-            body = f"{tapback.get('emoji')} {body}".strip()
-        if not body and message.get("attachments"):
-            body = "[bilaga]"
-        sender = message["sender"]
-        lines.append(f"[{message['display_date']}] {sender}: {body}")
-        for attachment in message.get("attachments", []):
-            name = attachment.get("transfer_name") or attachment.get("filename") or "bilaga"
-            path = attachment.get("path")
-            marker = "bild" if attachment.get("is_image") else "bilaga"
-            detail = vision_summary(attachment.get("vision") if isinstance(attachment, dict) else None)
-            suffix = f" — {detail}" if detail else ""
-            lines.append(f"  [{marker}] {name}{suffix}")
-            if path:
-                lines.append(f"  path: {path}")
-            exported_path = attachment.get("exported_path")
-            if exported_path:
-                lines.append(f"  extracted: {exported_path}")
-    return "\n".join(lines).rstrip() + "\n"
+def compact_attachment(attachment: dict[str, object], redact: bool) -> dict[str, object]:
+    item: dict[str, object] = {}
+    name = attachment.get("transfer_name") or attachment.get("filename")
+    if name:
+        item["name"] = Path(str(name)).name
+    kind = attachment.get("mime_type") or attachment.get("uti")
+    if kind:
+        item["type"] = str(kind)
+    if attachment.get("is_image"):
+        item["image"] = True
+    size = attachment.get("total_bytes")
+    if isinstance(size, int) and size > 0:
+        item["bytes"] = size
+    vision = compact_vision(attachment.get("vision"))
+    if vision:
+        item["vision"] = vision
+    text = attachment.get("text")
+    if text:
+        item["text"] = redact_text(str(text)) if redact else str(text)
+    if attachment.get("pages"):
+        item["pages"] = attachment["pages"]
+    rel = attachment.get("exported_rel") or attachment.get("exported_path")
+    if rel:
+        item["file"] = str(rel)
+    if attachment.get("extraction_error"):
+        item["error"] = str(attachment["extraction_error"])
+    return item
 
 
-def build_schema_key() -> dict[str, object]:
+def compact_message(
+    message: dict[str, object],
+    include_guids: bool,
+    redact: bool,
+    default_service: str | None,
+) -> dict[str, object]:
+    item: dict[str, object] = {
+        "id": int(message["message_id"]),
+        "t": compact_time(message.get("dt")),
+        "s": message.get("sender"),
+    }
+    if include_guids and message.get("guid"):
+        item["guid"] = message["guid"]
+    text = message.get("text")
+    if text:
+        item["text"] = redact_text(str(text)) if redact else str(text)
+    if message.get("message_type") == "audio":
+        item["kind"] = "voice"
+        if message.get("transcription"):
+            item["transcript"] = "apple"
+        else:
+            item["transcript"] = None
+    if message.get("reply_to"):
+        item["reply_to"] = message["reply_to"]
+    if isinstance(message.get("reply_after_s"), int):
+        item["reply_after_s"] = message["reply_after_s"]
+    if isinstance(message.get("read_after_s"), int):
+        item["read_after_s"] = message["read_after_s"]
+    reactions = message.get("reactions") or []
+    if reactions:
+        item["reactions"] = [
+            {"by": entry.get("by"), "emoji": entry.get("emoji")} for entry in reactions
+        ]
+    if message.get("unsent"):
+        item["unsent"] = True
+    versions = message.get("edit_versions")
+    if versions:
+        previous = [
+            redact_text(str(value)) if redact else str(value)
+            for value in versions
+            if str(value) != str(text)
+        ]
+        item["edited"] = {"versions": len(versions)}
+        if previous:
+            item["edited"]["previous"] = previous
+    if message.get("expressive"):
+        item["effect"] = message["expressive"]
+    if message.get("balloon"):
+        item["app"] = message["balloon"]
+        payload = message.get("balloon_payload")
+        if isinstance(payload, dict) and payload:
+            item["link"] = payload
+    service = message.get("service")
+    if service and service != default_service:
+        item["service"] = service
+    attachments = message.get("attachments") or []
+    if attachments:
+        item["att"] = [compact_attachment(entry, redact) for entry in attachments if isinstance(entry, dict)]
+    return item
+
+
+def build_field_legend() -> dict[str, str]:
     return {
-        "purpose": "Export of a local macOS Messages conversation. The file is JSON even when the filename ends in -json.txt.",
-        "encoding": "UTF-8; emoji and normalized text smileys are preserved as Unicode characters.",
-        "conversation": {
-            "me_name": "Local user name used for messages where is_from_me is true.",
-            "contact_name": "Readable contact name used for messages where is_from_me is false.",
-            "source": "Read-only export from ~/Library/Messages/chat.db.",
-        },
-        "message_fields": {
-            "message_id": "SQLite message ROWID from chat.db.",
-            "guid": "Apple Messages message GUID.",
-            "date": "Local ISO-8601 timestamp.",
-            "display_date": "Human-readable local timestamp.",
-            "sender": "Readable sender name, e.g. Me or Contact.",
-            "sender_name": "Same readable sender name as sender.",
-            "sender_role": "me for the local user, contact for the other person.",
-            "is_from_me": "True when the local macOS account sent the message.",
-            "handle": "Raw phone/email handle from Messages, when available.",
-            "service": "iMessage/SMS service label from Messages.",
-            "message_type": "message for ordinary events or audio for native Messages voice messages.",
-            "text": "Decoded message text; for transcribed voice messages this contains Apple's transcription.",
-            "transcription": "Apple's stored IMAudioTranscription text for a voice message; null when unavailable.",
-            "transcription_source": "apple_messages when the transcription came from the attributed message body.",
-            "transcription_available": "True only when Apple stored a non-empty voice-message transcription.",
-            "tapback": "Reaction metadata for tapbacks/custom reactions; null for normal messages.",
-            "attachments": "Attachment metadata; image attachments may include local Apple Vision output.",
-        },
-        "tapback_fields": {
-            "type": "Apple associated_message_type.",
-            "name": "Normalized reaction name when known.",
-            "emoji": "Rendered reaction emoji/text.",
-            "target_guid": "GUID of the message being reacted to when available.",
-            "removed": "True for removed reactions.",
-        },
-        "attachment_fields": {
-            "path": "Local attachment path from Messages.",
-            "is_image": "True for image-like attachments.",
-            "vision": "Apple Vision labels/OCR/face count when --describe-images was used and the file was available.",
-            "exported_path": "Copied attachment path when attachment_mode is extract or both.",
-            "extraction_error": "Copy error when an attachment could not be extracted.",
-        },
+        "id": "message ROWID in chat.db; stable on this Mac and usable to merge overlapping exports",
+        "t": "local send time, YYYY-MM-DD HH:MM:SS, in the timezone named in export.timezone",
+        "s": "sender name; see participants",
+        "text": "decoded message text; voice messages carry Apple's own transcription here",
+        "kind": "voice for native Messages voice notes; absent for ordinary messages",
+        "transcript": "apple when Apple stored a transcription, null when the voice note has none",
+        "reply_to": "id of the message this is an inline reply to",
+        "reply_after_s": "seconds since the other person's previous message (present only on turn changes)",
+        "read_after_s": "seconds between sending and the recipient reading it",
+        "reactions": "tapbacks placed ON this message: [{by, emoji}]. Reactions are not separate messages.",
+        "unsent": "true when the sender retracted the message; Messages usually clears the text too",
+        "edited": "{versions, previous[]} when the message was edited after sending",
+        "effect": "send effect such as impact, loud, invisibleink, confetti",
+        "app": "app/balloon type such as link, apple-pay, handwriting",
+        "link": "{url, title} preview for link balloons",
+        "service": "only present when it differs from export.default_service",
+        "att": "attachments: [{name, type, image, bytes, vision:{labels,ocr,faces}, text, file}]",
+        "_omitted": "Every field above is omitted when empty, false or unknown. Absent means none.",
     }
 
 
-def build_payload(
+def build_readme() -> str:
+    return (
+        "Compact export of one macOS Messages conversation, read-only from chat.db. "
+        "This file is JSON even when the name ends in -json.txt. "
+        "Empty fields are omitted rather than written as null, so a message is usually just id/t/s/text. "
+        "Tapbacks are folded into the reactions field of the message they target instead of appearing as "
+        "separate messages. stats and sessions are derived from messages and need no recomputation."
+    )
+
+
+def build_compact_payload(
     db_path: str | None,
     chat: dict[str, object],
+    chats: list[dict[str, object]],
     messages: list[dict[str, object]],
+    sessions: list[dict[str, object]],
+    stats: dict[str, object] | None,
+    orphan_reactions: list[dict[str, object]],
     notes: list[str],
     me_name: str,
     contact_name: str,
     date_from: str | None,
     date_to: str | None,
+    attachment_mode: str,
+    attachments_dir: str | None,
+    include_guids: bool,
+    redact: bool,
 ) -> dict[str, object]:
-    return {
-        "schema_key": build_schema_key(),
+    services = [str(message.get("service")) for message in messages if message.get("service")]
+    default_service = max(set(services), key=services.count) if services else None
+    handles = [str(item) for item in chat.get("handles", [])]
+    if redact:
+        handles = [redact_identifier(item) or "" for item in handles]
+
+    payload: dict[str, object] = {
+        "schema": SCHEMA_VERSION,
+        "readme": build_readme(),
+        "fields": build_field_legend(),
         "export": {
             "generated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "source": db_path,
             "date_from": date_from,
             "date_to": date_to,
-            "me_name": me_name,
-            "contact_name": contact_name,
-            "format_note": "This is JSON data. The recommended export filename ends with -json.txt for readability in plain text tools.",
+            "timezone": dt.datetime.now().astimezone().strftime("%z"),
+            "default_service": default_service,
+            "attachment_mode": attachment_mode,
+            "attachments_dir": attachments_dir,
+            "redacted": redact,
         },
-        "database": db_path,
-        "chat": chat,
         "participants": {
-            "me": {"name": me_name, "role": "me"},
-            "contact": {"name": contact_name, "role": "contact", "handles": chat.get("handles", [])},
+            me_name: {"role": "me"},
+            contact_name: {"role": "contact", "handles": handles},
         },
-        "messages": messages,
-        "notes": notes,
+        "chat": {
+            "title": chat.get("title"),
+            "chat_ids": [int(item["chat_id"]) for item in chats],
+            "service": chat.get("service_name"),
+        },
     }
+    if stats is not None:
+        payload["stats"] = stats
+    if sessions:
+        payload["sessions"] = sessions
+    payload["messages"] = [
+        compact_message(message, include_guids, redact, default_service) for message in messages
+    ]
+    if orphan_reactions:
+        payload["orphan_reactions"] = orphan_reactions
+        notes = notes + [
+            f"{len(orphan_reactions)} reactions target messages outside the exported window; "
+            "they are listed under orphan_reactions."
+        ]
+    if notes:
+        payload["notes"] = notes
+    return payload
+
+
+def format_text(payload: dict[str, object]) -> str:
+    chat = payload["chat"]
+    lines = [f"Chat: {chat.get('title')} ({chat.get('service') or 'unknown service'})"]
+    participants = payload.get("participants") or {}
+    for name, info in participants.items():
+        handles = info.get("handles") if isinstance(info, dict) else None
+        if handles:
+            lines.append(f"{name}: " + ", ".join(str(item) for item in handles))
+    for note in payload.get("notes") or []:
+        lines.append(f"Obs: {note}")
+    lines.append("")
+
+    current_day: str | None = None
+    for message in payload["messages"]:
+        stamp = str(message.get("t") or "")
+        day = stamp[:10]
+        if day and day != current_day:
+            lines.append(f"— {day} —")
+            current_day = day
+        body = message.get("text") or ""
+        if message.get("kind") == "voice":
+            if message.get("transcript"):
+                body = f"[röstmeddelande; Apple-transkribering] {body}".strip()
+            else:
+                body = "[röstmeddelande utan transkribering]"
+        if message.get("unsent"):
+            body = "[ångrat meddelande]"
+        if not body and message.get("att"):
+            body = "[bilaga]"
+        prefix = ""
+        if message.get("reply_to"):
+            prefix = f"(svar på #{message['reply_to']}) "
+        lines.append(f"[{stamp[11:16]}] {message.get('s')}: {prefix}{body}")
+        for reaction in message.get("reactions") or []:
+            lines.append(f"  ↳ {reaction.get('emoji')} från {reaction.get('by')}")
+        if message.get("edited"):
+            for previous in message["edited"].get("previous") or []:
+                lines.append(f"  ↳ tidigare version: {previous}")
+        if message.get("link"):
+            link = message["link"]
+            lines.append(f"  [länk] {link.get('title') or ''} {link.get('url') or ''}".rstrip())
+        for attachment in message.get("att") or []:
+            name = attachment.get("name") or "bilaga"
+            marker = "bild" if attachment.get("image") else "bilaga"
+            vision = attachment.get("vision") or {}
+            detail_parts: list[str] = []
+            if vision.get("labels"):
+                detail_parts.append("troligen " + ", ".join(vision["labels"]))
+            if vision.get("ocr"):
+                detail_parts.append('text: "' + " / ".join(vision["ocr"][:3]) + '"')
+            if vision.get("faces"):
+                detail_parts.append(f"{vision['faces']} ansikten")
+            if attachment.get("text"):
+                detail_parts.append("innehåll: " + str(attachment["text"])[:160])
+            suffix = f" — {'; '.join(detail_parts)}" if detail_parts else ""
+            lines.append(f"  [{marker}] {name}{suffix}")
+            if attachment.get("file"):
+                lines.append(f"  extracted: {attachment['file']}")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def auto_output_filename(me_name: str, contact_name: str, date_from: str | None, date_to: str | None) -> str:
@@ -1059,15 +1934,22 @@ def auto_output_filename(me_name: str, contact_name: str, date_from: str | None,
     return f"{safe_filename_part(me_name)}-{safe_filename_part(contact_name)}-{start}-{end}-json.txt"
 
 
-def write_or_print_payload(payload: dict[str, object], args: argparse.Namespace) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    if args.output:
-        output = args.output
-        if output == "auto":
-            output = auto_output_filename(args.me_name, args.contact_name, args.date_from, args.date_to)
-        output_path = Path(output).expanduser()
-        if args.output_dir and not output_path.is_absolute():
-            output_path = Path(args.output_dir).expanduser() / output_path
+def resolve_output_path(args: argparse.Namespace, contact_name: str) -> Path | None:
+    if not args.output:
+        return None
+    output = args.output
+    if output == "auto":
+        output = auto_output_filename(args.me_name, contact_name, args.date_from, args.date_to)
+    output_path = Path(output).expanduser()
+    if args.output_dir and not output_path.is_absolute():
+        output_path = Path(args.output_dir).expanduser() / output_path
+    return output_path
+
+
+def write_or_print_payload(payload: dict[str, object], output_path: Path | None) -> None:
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(text + "\n", encoding="utf-8")
         print(str(output_path))
     else:
@@ -1095,9 +1977,14 @@ def build_parser(config: dict[str, object] | None = None) -> argparse.ArgumentPa
         default=bool(config.get("include_group_chats", False)),
         help="Allow group chats when --include-all-matching-chats is used.",
     )
-    parser.add_argument("--limit", type=int, default=int(config.get("limit", 10)), help="Number of chats or messages to return.")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Number of chats or messages. 0 means no limit. Omitted with --date-from/--date-to means the whole range.",
+    )
     parser.add_argument("--date-from", help="Start date/time inclusive, e.g. 2026-05-22.")
-    parser.add_argument("--date-to", help="End date/time inclusive, e.g. 2026-05-27.")
+    parser.add_argument("--date-to", help="End date/time inclusive, e.g. 2026-05-27 (covers the whole day).")
     parser.add_argument("--list-chats", action="store_true", help="List matching chats instead of messages.")
     parser.add_argument(
         "--resolve-contacts",
@@ -1113,10 +2000,64 @@ def build_parser(config: dict[str, object] | None = None) -> argparse.ArgumentPa
         help="Attachment handling: none, vision, extract, or both.",
     )
     parser.add_argument("--attachments-dir", default=config.get("attachments_dir"), help="Directory for copied attachments.")
-    parser.add_argument("--format", choices=["text", "json"], default=config.get("format", "text"), help="Output format.")
-    parser.add_argument("--output", help='Write JSON to this path, or "auto" for ME-CONTACT-start-date-end-date-json.txt.')
+    parser.add_argument(
+        "--doc-text-chars",
+        type=int,
+        default=int(config.get("doc_text_chars", DEFAULT_DOC_TEXT_CHARS)),
+        help=f"Characters of extracted PDF/DOCX/text attachment content to keep. 0 disables. Default: {DEFAULT_DOC_TEXT_CHARS}.",
+    )
+    parser.add_argument(
+        "--session-gap-hours",
+        type=float,
+        default=float(config.get("session_gap_hours", DEFAULT_SESSION_GAP_HOURS)),
+        help=f"Silence that starts a new conversation session. Default: {DEFAULT_SESSION_GAP_HOURS}.",
+    )
+    parser.add_argument(
+        "--silence-days",
+        type=int,
+        default=int(config.get("silence_days", DEFAULT_SILENCE_DAYS)),
+        help=f"Gap length reported as a silence in stats. Default: {DEFAULT_SILENCE_DAYS}.",
+    )
+    parser.add_argument(
+        "--stats",
+        action=argparse.BooleanOptionalAction,
+        default=bool(config.get("stats", True)),
+        help="Include the derived stats and sessions blocks. Default: on.",
+    )
+    parser.add_argument(
+        "--include-guids",
+        action=argparse.BooleanOptionalAction,
+        default=bool(config.get("include_guids", False)),
+        help="Keep Apple message GUIDs in the export. Off by default; ids are enough to merge exports.",
+    )
+    parser.add_argument(
+        "--redact-handles",
+        action=argparse.BooleanOptionalAction,
+        default=bool(config.get("redact_handles", False)),
+        help="Mask phone numbers and email addresses in handles and in message text.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=OUTPUT_FORMATS,
+        default=config.get("format", "compact"),
+        help="Output format. compact (default) is JSON for AI analysis; text is a readable transcript; json is an alias for compact.",
+    )
+    parser.add_argument("--output", help='Write output to this path, or "auto" for ME-CONTACT-start-date-end-date-json.txt.')
     parser.add_argument("--output-dir", default=config.get("output_dir"), help="Directory for relative output paths.")
     return parser
+
+
+def resolve_limit(args: argparse.Namespace, config: dict[str, object]) -> int | None:
+    """Explicit --limit wins; a date range without --limit means the whole range."""
+    if args.limit is not None:
+        return None if args.limit <= 0 else args.limit
+    if args.date_from or args.date_to:
+        return None
+    configured = config.get("limit")
+    if configured is not None:
+        value = int(configured)
+        return None if value <= 0 else value
+    return DEFAULT_LIMIT
 
 
 def main() -> int:
@@ -1138,19 +2079,19 @@ def main() -> int:
 
     notes: list[str] = []
     db_path = expand_local_path(args.db)
+    limit = resolve_limit(args, config)
 
     if args.list_chats:
-        chats, notes = find_chats(conn, args.contact, args.limit, args.resolve_contacts)
-        payload = {"database": db_path, "chats": chats, "notes": notes}
-        if args.format == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
-        else:
+        chats, notes = find_chats(conn, args.contact, limit or 50, args.resolve_contacts)
+        if args.format == "text":
             for chat in chats:
                 handles = ", ".join(str(item) for item in chat.get("handles", []))
                 last = chat.get("last_date") or "unknown"
                 print(f"{chat['chat_id']}: {chat['title']} [{chat['service_name']}] last={last} handles={handles}")
             for note in notes:
                 print(f"Obs: {note}", file=sys.stderr)
+        else:
+            print(json.dumps({"database": db_path, "chats": chats, "notes": notes}, ensure_ascii=False, indent=2))
         return 0
 
     chat: dict[str, object] | None = None
@@ -1162,7 +2103,7 @@ def main() -> int:
             return 1
         selected_chats = [chat]
     else:
-        chats, notes = find_chats(conn, args.contact, max(args.limit, 10), args.resolve_contacts)
+        chats, notes = find_chats(conn, args.contact, 200, args.resolve_contacts)
         if not chats:
             eprint("No matching chat found.")
             for note in notes:
@@ -1197,10 +2138,16 @@ def main() -> int:
     except Exception as exc:
         eprint(f"Invalid date filter: {exc}")
         return 2
-    limit = args.limit
-    if args.date_from or args.date_to:
-        limit = limit if limit and limit > 0 else None
+
     contact_name = args.contact_name or str(chat.get("display_name") or chat.get("title") or args.contact or "Contact")
+    handle_names: dict[str, str] = {}
+    if args.resolve_contacts and args.contact:
+        for entry in lookup_contacts(args.contact):
+            name = str(entry.get("name") or contact_name)
+            for key in ("phones", "emails"):
+                for value in entry.get(key) or []:
+                    handle_names[str(value)] = name
+
     messages: list[dict[str, object]] = []
     for selected_chat in selected_chats:
         messages.extend(
@@ -1212,27 +2159,68 @@ def main() -> int:
                 date_to_ns,
                 args.me_name,
                 contact_name,
+                handle_names,
+                is_group=not chat_is_one_to_one(selected_chat),
             )
         )
     messages.sort(key=lambda item: (item.get("date") or "", int(item.get("message_id") or 0)))
     messages = deduplicate_messages(messages)
     if limit is not None and limit > 0 and len(selected_chats) > 1:
         messages = messages[-limit:]
+
     attachment_mode = effective_attachment_mode(args.attachment_mode, args.describe_images)
     if attachment_mode in {"vision", "both"}:
         add_vision_descriptions(messages)
+    if args.doc_text_chars > 0:
+        add_document_text(messages, args.doc_text_chars)
+
+    output_path = resolve_output_path(args, contact_name)
     attachments_dir: str | None = None
     if attachment_mode in {"extract", "both"}:
         attachments_dir = str(args.attachments_dir or Path(args.output_dir or ".") / "attachments")
-        extract_attachments(messages, attachments_dir, contact_name)
-    payload = build_payload(db_path, chat, messages, notes, args.me_name, contact_name, args.date_from, args.date_to)
-    payload["chats"] = selected_chats
-    payload["export"]["attachment_mode"] = attachment_mode
-    payload["export"]["attachments_dir"] = str(Path(attachments_dir).expanduser().resolve()) if attachments_dir else None
-    if args.format == "json":
-        write_or_print_payload(payload, args)
+        relative_to = str(output_path.parent) if output_path is not None else None
+        extract_attachments(messages, attachments_dir, contact_name, relative_to)
+        attachments_dir = str(Path(expand_local_path(attachments_dir) or attachments_dir).resolve())
+
+    messages, orphan_reactions = fold_reactions(messages)
+    resolve_threads(messages)
+    compute_timing(messages)
+    sessions = build_sessions(messages, args.session_gap_hours) if args.stats else []
+    stats = (
+        build_stats(messages, sessions, orphan_reactions, args.silence_days, args.session_gap_hours)
+        if args.stats
+        else None
+    )
+
+    payload = build_compact_payload(
+        db_path,
+        chat,
+        selected_chats,
+        messages,
+        sessions,
+        stats,
+        orphan_reactions,
+        notes,
+        args.me_name,
+        contact_name,
+        args.date_from,
+        args.date_to,
+        attachment_mode,
+        attachments_dir,
+        args.include_guids,
+        args.redact_handles,
+    )
+
+    if args.format == "text":
+        text = format_text(payload)
+        if output_path is not None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(text, encoding="utf-8")
+            print(str(output_path))
+        else:
+            print(text, end="")
     else:
-        print(format_text(payload), end="")
+        write_or_print_payload(payload, output_path)
     return 0
 
 
