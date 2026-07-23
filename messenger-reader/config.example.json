@@ -1,10 +1,16 @@
 {
   "me_name": "Me",
-  "attachment_mode": "none",
+  "format": "compact",
+  "attachment_mode": "vision",
   "attachments_dir": "./exports/attachments",
+  "output_dir": "./exports",
   "resolve_contacts": true,
   "include_all_matching_chats": true,
   "include_group_chats": false,
-  "format": "json",
-  "output_dir": "./exports"
+  "stats": true,
+  "session_gap_hours": 6,
+  "silence_days": 7,
+  "doc_text_chars": 2000,
+  "include_guids": false,
+  "redact_handles": false
 }

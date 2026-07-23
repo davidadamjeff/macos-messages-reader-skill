@@ -2,7 +2,7 @@
 
 A local, read-only Agent Skill for searching, exporting, and summarizing conversations from macOS Messages `chat.db`. It works with Codex, Claude Code, and directly from the command line.
 
-It supports SMS and iMessage, contact resolution, merged one-to-one histories, Apple voice-message transcriptions, tapbacks, attachments, emoji-preserving rich-text decoding, JSON/text output, local Apple Vision analysis, and optional attachment extraction.
+It supports SMS and iMessage, contact resolution, merged one-to-one histories, Apple voice-message transcriptions, folded tapbacks, replies, edits and unsent messages, attachments, emoji-preserving rich-text decoding, compact JSON/text output, local Apple Vision analysis, document-text extraction, and optional attachment extraction.
 
 ## How this differs from other exporters
 
@@ -16,7 +16,9 @@ Compared with [VasimPatel/imessage-exporter](https://github.com/VasimPatel/imess
 - message GUID deduplication and default exclusion of group conversations
 - decoding attributed message bodies while preserving short text and emoji
 - decoding Apple's stored transcriptions for native Messages voice notes
-- tapbacks, attachment metadata, optional extraction, and local Apple Vision analysis
+- compact, self-describing exports with conversation sessions and derived response-time/activity statistics
+- folded tapbacks, inline reply links, edit/unsend history, attachment metadata, optional extraction, and local Apple Vision analysis
+- local text extraction from PDF, DOCX, and plain-text attachments
 
 `imessage-exporter` is a better fit when you want a conventional bulk archive organized by contact and date, CSV output, scheduled database snapshots and backups, or Qdrant preparation. The projects are complementary: use this one for conversational retrieval and agent workflows, and a bulk exporter for long-running archival pipelines.
 
@@ -77,7 +79,7 @@ python3 messenger-reader/scripts/messages_query.py \
   --resolve-contacts \
   --include-all-matching-chats \
   --limit 0 \
-  --format json \
+  --format compact \
   --output auto
 ```
 
@@ -106,6 +108,12 @@ python3 messenger-reader/scripts/messages_query.py \
 
 Copied attachments are organized under `<attachments-dir>/<contact>/<message-id>/`. Original Messages attachments are left untouched.
 
+## Analysis-ready exports
+
+`compact` is the default JSON format. It keeps the underlying message data while omitting empty fields and including a `readme` plus a field legend in every export. Reactions are attached to their target messages, replies link to the message they answer, and optional `stats`/`sessions` blocks provide response-time, activity, and conversation-gap context without sending a separate analysis pass over raw data.
+
+Use `--redact-handles` for exports leaving your machine. It masks phone numbers and email addresses in participant handles and message text. Use `--no-stats` to omit derived metrics and `--include-guids` only when Apple identifiers are needed for follow-up processing.
+
 ## Configuration
 
 Copy `messenger-reader/config.example.json` to a private location such as `config.json`, then run:
@@ -126,6 +134,7 @@ Command-line arguments override configuration values. Boolean config options can
 python3 -m unittest discover -s messenger-reader/tests -v
 xcrun swiftc -typecheck messenger-reader/scripts/contacts_lookup.swift
 xcrun swiftc -typecheck messenger-reader/scripts/vision_describe.swift
+xcrun swiftc -typecheck messenger-reader/scripts/doc_text.swift
 ```
 
 ## License
