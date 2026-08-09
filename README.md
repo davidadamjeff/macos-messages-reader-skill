@@ -1,6 +1,6 @@
-# macOS Messages Reader
+# macOS iMessages (and SMS) Reader
 
-> A local, read-only skill and command-line tool for finding, exporting, and summarizing your macOS Messages conversations.
+> A local, read-only skill and command-line tool for finding, exporting, and summarizing your macOS iMessages and SMS conversations.
 
 Use it with Codex, Claude Code, or directly from the terminal. It reads Apple’s live Messages database without modifying it, so you can retrieve a focused conversation instead of creating a bulk archive first.
 
@@ -33,8 +33,8 @@ It is particularly useful when you want to:
 **Requirements:** macOS, Python 3.9+, and **Full Disk Access** for the terminal or local agent host. Install Xcode Command Line Tools only if you want optional Vision or document-text extraction.
 
 ```bash
-git clone https://github.com/davidadamjeff/macos-messages-reader-skill.git
-cd macos-messages-reader-skill
+git clone https://github.com/davidadamjeff/macos-imessages-and-sms-reader.git
+cd macos-imessages-and-sms-reader
 python3 messenger-reader/scripts/messages_query.py \
   --contact "+12025550100" \
   --limit 10 \
