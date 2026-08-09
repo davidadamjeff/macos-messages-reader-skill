@@ -4,6 +4,24 @@ A local, read-only Agent Skill for searching, exporting, and summarizing convers
 
 It supports SMS and iMessage, contact resolution, merged one-to-one histories, Apple voice-message transcriptions, folded tapbacks, replies, edits and unsent messages, attachments, emoji-preserving rich-text decoding, compact JSON/text output, local Apple Vision analysis, document-text extraction, and optional attachment extraction.
 
+## Start here
+
+This is the shortest path to a successful, read-only query:
+
+```bash
+git clone https://github.com/davidadamjeff/macos-messages-reader-skill.git
+cd macos-messages-reader-skill
+python3 messenger-reader/scripts/messages_query.py \
+  --contact "+12025550100" \
+  --limit 10 \
+  --format text
+```
+
+If macOS refuses access to the database, give the terminal or local agent app
+**Full Disk Access**, then run the same command again. See
+[troubleshooting](docs/troubleshooting.md) for permission errors, empty results,
+and attachment issues.
+
 ## How this differs from other exporters
 
 This project is an agent-first, selective reader rather than a bulk archive pipeline. It is designed for requests such as "show my latest messages with Alex," date-bounded conversation exports, and AI-assisted summaries while keeping database access read-only.
@@ -42,21 +60,34 @@ Do not commit exports, copied attachments, contact files, personal config files,
 
 ```bash
 git clone https://github.com/davidadamjeff/macos-messages-reader-skill.git
+cd macos-messages-reader-skill
 mkdir -p ~/.codex/skills
-ln -s "$(pwd)/macos-messages-reader-skill/messenger-reader" ~/.codex/skills/messenger-reader
+ln -s "$(pwd)/messenger-reader" ~/.codex/skills/messenger-reader
 ```
 
 ## Install for Claude Code
 
 ```bash
 git clone https://github.com/davidadamjeff/macos-messages-reader-skill.git
+cd macos-messages-reader-skill
 mkdir -p ~/.claude/skills
-ln -s "$(pwd)/macos-messages-reader-skill/messenger-reader" ~/.claude/skills/messenger-reader
+ln -s "$(pwd)/messenger-reader" ~/.claude/skills/messenger-reader
 ```
 
 Claude Code can invoke it automatically from the skill description or explicitly as `/messenger-reader`. The `agents/openai.yaml` file only provides optional Codex UI metadata and is not required by Claude Code.
 
 Both integrations require a local macOS session with filesystem access and Full Disk Access. Cloud-only sessions cannot read `~/Library/Messages/chat.db` from your Mac.
+
+## What stays local, and what does not
+
+The database query, contact lookup, attachment copying, Apple Vision, and
+document-text extraction all run locally. The project never writes to
+`chat.db`.
+
+An AI provider only sees data that you or an agent pass into its conversation.
+For sensitive material, use the command-line interface and keep exports local.
+Use `--redact-handles` before sharing an export, and never commit generated
+exports, copied attachments, or a personal configuration file.
 
 ## Basic usage
 
@@ -136,6 +167,9 @@ xcrun swiftc -typecheck messenger-reader/scripts/contacts_lookup.swift
 xcrun swiftc -typecheck messenger-reader/scripts/vision_describe.swift
 xcrun swiftc -typecheck messenger-reader/scripts/doc_text.swift
 ```
+
+For user-facing setup and permission problems, see
+[docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## License
 
