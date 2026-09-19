@@ -30,6 +30,8 @@ It is particularly useful when you want to:
 
 ## Quick start
 
+Just prompt Claude/Codex: install skill https://github.com/davidadamjeff/macos-imessage-sms-exporter
+
 **Requirements:** macOS, Python 3.9+, and **Full Disk Access** for the terminal or local agent host. Install Xcode Command Line Tools only if you want optional Vision or document-text extraction.
 
 ```bash
